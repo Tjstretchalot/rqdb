@@ -125,7 +125,7 @@ class AsyncConnection:
     def __init__(
         self,
         hosts: List[str],
-        timeout: int = 5,
+        timeout: Union[float, aiohttp.ClientTimeout, None] = 5,
         max_redirects: int = 2,
         max_attempts_per_host: int = 2,
         read_consistency: ReadConsistency = DEFAULT_READ_CONSISTENCY,
@@ -143,8 +143,13 @@ class AsyncConnection:
                 format, then it should be surrounded in square brackets
                 if the port is specified, i.e., [::1]:4001.
 
-            timeout (int): The number of seconds to wait for a response
-                from a host before giving up.
+            timeout (float, aiohttp.ClientTimeout or None): The timeout for
+                each request to a host. A number of seconds `t` becomes
+                `ClientTimeout(connect=t, sock_read=t, total=t * 10)`. A
+                `ClientTimeout` is used as given. None passes no per-request
+                timeout, so the session's own timeout applies, which is useful
+                when `session` is replaced with a preconfigured
+                `aiohttp.ClientSession`.
 
             max_redirects (int): The maximum number of redirects to follow
                 when executing a query.
@@ -173,8 +178,8 @@ class AsyncConnection:
         self.hosts: List[Tuple[str, int]] = [parse_host(h) for h in hosts]
         """The host addresses to connect to as a list of (hostname, port) pairs."""
 
-        self.timeout: int = timeout
-        """The number of seconds to wait for a response from a node."""
+        self.timeout: Union[float, aiohttp.ClientTimeout, None] = timeout
+        """The per-request timeout; see `__init__` for the accepted values."""
 
         self.max_redirects: int = max_redirects
         """The maximum number of redirects to follow when executing a query."""
@@ -232,6 +237,21 @@ class AsyncConnection:
         if freshness is None:
             freshness = self.freshness
         return AsyncCursor(self, read_consistency, freshness)
+
+    def _request_timeout_kwargs(self) -> Dict[str, aiohttp.ClientTimeout]:
+        # aiohttp replaces the session timeout with a per-request one rather
+        # than merging them, so None must omit the argument entirely.
+        if self.timeout is None:
+            return {}
+        if isinstance(self.timeout, aiohttp.ClientTimeout):
+            return {"timeout": self.timeout}
+        return {
+            "timeout": aiohttp.ClientTimeout(
+                connect=self.timeout,
+                sock_read=self.timeout,
+                total=self.timeout * 10,
+            )
+        }
 
     async def try_hosts(
         self,
@@ -539,12 +559,8 @@ class AsyncConnection:
                     current_host,
                     json=json,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(
-                        connect=self.timeout,
-                        sock_read=self.timeout,
-                        total=self.timeout * 10,
-                    ),
                     allow_redirects=False,
+                    **self._request_timeout_kwargs(),
                 )
                 await response.__aenter__()
 
@@ -636,12 +652,8 @@ class AsyncConnection:
                 f"http://{host}:{port}/db/query?level=weak&redirect",
                 json=[["SELECT 1"]],
                 headers={"Content-Type": "application/json; charset=UTF-8"},
-                timeout=aiohttp.ClientTimeout(
-                    connect=self.timeout,
-                    sock_read=self.timeout,
-                    total=self.timeout * 10,
-                ),
                 allow_redirects=False,
+                **self._request_timeout_kwargs(),
             )
             await response.__aenter__()
 
