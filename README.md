@@ -141,6 +141,38 @@ Backups can be initiated using `conn.backup(filepath: str, raw: bool = False)`.
 The download will be streamed to the given filepath. Both the sql format and a
 compressed sqlite format are supported.
 
+### Providing an aiohttp session
+
+`connect_async` accepts `session=`, an `aiohttp.ClientSession` you create and
+close yourself. This lets many connections share one connection pool, and the
+session's own configuration applies to every request, including its timeout
+(the `timeout` argument is not used in this case). That includes its default
+headers and settings such as `raise_for_status`, so use a session dedicated to
+rqlite rather than one shared with other APIs.
+
+Set the session's timeout yourself: a session created without one gets
+aiohttp's default (currently `total=300, sock_connect=30` and no `sock_read`),
+so a request to a hung node fails with `asyncio.TimeoutError` only after five
+minutes, without trying another node. In the example below, `sock_connect`
+detects a node that doesn't accept the connection within 2 seconds, and
+`sock_read` one that sends nothing for 5 seconds before its response starts;
+the request is then retried on another node. A `sock_read` expiry comes after
+the request was sent, so a slow write can run twice, as with the `timeout`
+argument. If you also set `total`, an expired `total` is raised as
+`asyncio.TimeoutError` and not retried.
+
+```py
+import aiohttp
+import rqdb
+
+async def main():
+    timeout = aiohttp.ClientTimeout(sock_connect=2, sock_read=5)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        conn = rqdb.connect_async(['127.0.0.1:4001'], session=session)
+        cursor = conn.cursor()
+        await cursor.execute('SELECT 1')
+```
+
 ### Logging
 
 By default this will log using the standard `logging` module. This can be disabled

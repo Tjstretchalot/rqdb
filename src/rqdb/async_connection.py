@@ -131,6 +131,7 @@ class AsyncConnection:
         read_consistency: ReadConsistency = DEFAULT_READ_CONSISTENCY,
         freshness: str = "5m",
         log: Union[rqdb.logging.LogConfig, bool] = True,
+        session: Optional[aiohttp.ClientSession] = None,
     ):
         """Initializes a new synchronous Connection. This is typically
         called with the alias rqlite.connect
@@ -144,7 +145,8 @@ class AsyncConnection:
                 if the port is specified, i.e., [::1]:4001.
 
             timeout (int): The number of seconds to wait for a response
-                from a host before giving up.
+                from a host before giving up. Not used when `session` is
+                given; the session's own timeout applies instead.
 
             max_redirects (int): The maximum number of redirects to follow
                 when executing a query.
@@ -162,6 +164,16 @@ class AsyncConnection:
             log (bool or LogConfig): If True, logs will have the default settings.
                 If False, logs will be disabled. If a LogConfig, the
                 configuration of the logs.
+
+            session (aiohttp.ClientSession or None): A session to send
+                requests with, e.g. one shared by many connections. Its own
+                configuration, including its timeout, applies to every request;
+                without an explicit timeout that is aiohttp's default
+                (currently `total=300, sock_connect=30`, no `sock_read`).
+                The caller owns it: the connection can be used without
+                `async with`, and exiting the connection does not close the
+                session. If None, the connection opens its own session on
+                `async with` and closes it on exit.
         """
         if log is True:
             log_config = rqdb.logging.LogConfig()
@@ -174,7 +186,8 @@ class AsyncConnection:
         """The host addresses to connect to as a list of (hostname, port) pairs."""
 
         self.timeout: int = timeout
-        """The number of seconds to wait for a response from a node."""
+        """The number of seconds to wait for a response from a node. Not used
+        when a session is provided."""
 
         self.max_redirects: int = max_redirects
         """The maximum number of redirects to follow when executing a query."""
@@ -194,17 +207,23 @@ class AsyncConnection:
         self.log_config = log_config
         """The log configuration for this connection and all cursors it creates."""
 
-        self.session: Optional[aiohttp.ClientSession] = None
+        self.session: Optional[aiohttp.ClientSession] = session
         """The aiohttp session used to make requests to the cluster."""
 
+        self._owns_session: bool = session is None
+        """True if the connection opens and closes its own session."""
+
     async def __aenter__(self) -> "AsyncConnection":
-        """Initializes the client session"""
-        self.session = aiohttp.ClientSession()
-        await self.session.__aenter__()
+        """Initializes the client session, unless the caller provided one"""
+        if self._owns_session:
+            self.session = aiohttp.ClientSession()
+            await self.session.__aenter__()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Closes the client session"""
+        """Closes the client session, unless the caller provided it"""
+        if not self._owns_session:
+            return
         session = self.session
         assert session is not None, "Exiting connection without entering it"
         self.session = None
@@ -232,6 +251,17 @@ class AsyncConnection:
         if freshness is None:
             freshness = self.freshness
         return AsyncCursor(self, read_consistency, freshness)
+
+    def _request_timeout(self, session: aiohttp.ClientSession) -> aiohttp.ClientTimeout:
+        # aiohttp replaces the session timeout with a per-request one rather
+        # than merging them, so a provided session keeps its own.
+        if not self._owns_session:
+            return session.timeout
+        return aiohttp.ClientTimeout(
+            connect=self.timeout,
+            sock_read=self.timeout,
+            total=self.timeout * 10,
+        )
 
     async def try_hosts(
         self,
@@ -539,11 +569,7 @@ class AsyncConnection:
                     current_host,
                     json=json,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(
-                        connect=self.timeout,
-                        sock_read=self.timeout,
-                        total=self.timeout * 10,
-                    ),
+                    timeout=self._request_timeout(self.session),
                     allow_redirects=False,
                 )
                 await response.__aenter__()
@@ -636,11 +662,7 @@ class AsyncConnection:
                 f"http://{host}:{port}/db/query?level=weak&redirect",
                 json=[["SELECT 1"]],
                 headers={"Content-Type": "application/json; charset=UTF-8"},
-                timeout=aiohttp.ClientTimeout(
-                    connect=self.timeout,
-                    sock_read=self.timeout,
-                    total=self.timeout * 10,
-                ),
+                timeout=self._request_timeout(self.session),
                 allow_redirects=False,
             )
             await response.__aenter__()
